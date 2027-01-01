@@ -84,6 +84,49 @@ fi
 git commit -q -m "chore(kit): sync to $version"
 git push -q -f -u origin "$branch"
 
+# #92: GITHUB_TOKEN may not START runs by opening a PR, but it may dispatch
+# them — workflow_dispatch is the documented exception. A run dispatched on the
+# sync branch reports on its head SHA, which is the PR head, so the PR gets real
+# checks. Start every check workflow: those triggered by pull_request AND accepting
+# workflow_dispatch, plus workflows that report a required check. A deploy or
+# release workflow is otherwise never touched. Needs actions: write in
+# kit-sync.yml; an older kit-sync.yml without it gets a warning, not a failure.
+rules_ok=0
+rule_checks="[]"
+if rule_output="$(gh api "repos/{owner}/{repo}/rules/branches/$BASE" \
+                    --jq '[.[] | select(.type == "required_status_checks") | .parameters.required_status_checks[]]' 2>/dev/null)"; then
+  rules_ok=1
+  rule_checks="$rule_output"
+fi
+
+# Classic branch protection is separate from rulesets. Most tokens cannot read it,
+# and an unprotected branch answers 404, so this is best-effort.
+classic_checks="[]"
+if classic_output="$(gh api "repos/{owner}/{repo}/branches/$BASE/protection/required_status_checks" \
+                       --jq '[.contexts[]?]' 2>/dev/null)"; then
+  classic_checks="$classic_output"
+fi
+
+check_plan="$(KIT_RULES="$rule_checks" KIT_CLASSIC="$classic_checks" KIT_RULES_OK="$rules_ok" node "$KIT/utility/kit-sync-checks.mjs")"
+
+dispatchable="$(CHECK_PLAN="$check_plan" node -e 'process.stdout.write(JSON.parse(process.env.CHECK_PLAN).dispatchable.join(" "))')"
+required="$(CHECK_PLAN="$check_plan" node -e 'process.stdout.write(JSON.parse(process.env.CHECK_PLAN).missing.join("\n"))')"
+if [ -n "$required" ]; then
+  echo "::warning::Some required checks cannot be started on $branch:"
+  echo "$required"
+fi
+
+dispatch_checks() {
+  local wf
+  for wf in $dispatchable; do
+    if gh workflow run "$wf" --ref "$branch" >/dev/null 2>&1; then
+      echo "Dispatched $wf on $branch."
+    else
+      echo "::warning::Could not dispatch $wf on $branch (kit-sync.yml may lack actions: write)."
+    fi
+  done
+}
+
 # Only an OPEN PR counts. `gh pr view "$branch"` also finds a closed or merged PR
 # for the same head, and the branch name is `chore/kit-sync-<installed version>`,
 # so a later sync at the same version (a new ref on master, e.g. v1.13.0-6-g…)
@@ -91,19 +134,8 @@ git push -q -f -u origin "$branch"
 # stopped — its branch pushed with no PR (jwilleke/ngdpbase#1308).
 if [ -n "$(gh pr list --head "$branch" --state open --json number --jq '.[].number')" ]; then
   echo "PR already open for $branch."
+  dispatch_checks
   exit 0
-fi
-
-# #70: a base branch with required status checks can never merge this PR.
-# GITHUB_TOKEN does not start workflow runs for events it creates, so the required
-# checks never run, and the PR sits MERGEABLE but BLOCKED with no failure to notice
-# — the checks that DO appear (CodeQL, GitGuardian) trigger independently and go
-# green, which makes it look healthy. The sync cannot fix this; it can stop being
-# silent about it. jwilleke/yourphr#562 sat blocked for a day this way.
-required=""
-if contexts="$(gh api "repos/{owner}/{repo}/branches/$BASE/protection/required_status_checks" \
-                 --jq '.contexts[]?' 2>/dev/null)" && [ -n "$contexts" ]; then
-  required="$(printf '%s' "$contexts" | sed 's/^/- `/; s/$/`/')"
 fi
 
 body="Automated kit sync applied by \`install-kit.sh\` from
@@ -121,32 +153,36 @@ upstream in the template — the next sync would overwrite a local fix.
 
 Changes under \`.github/workflows/\` are not included: \`GITHUB_TOKEN\` may not push them."
 
+if [ -n "$dispatchable" ]; then
+  body="$body
+
+The sync dispatches these check workflows on this branch itself, so their checks do report here:
+$(for wf in $dispatchable; do printf -- '\n- `%s`' "$wf"; done)"
+fi
+
 if [ -n "$required" ]; then
   body="$body
 
 ---
 
-**This PR cannot merge on its own.** \`$BASE\` requires these status checks:
+**This PR cannot merge on its own until these required checks run.** The sync could not start them:
 
 $required
 
-None of them will run here. GitHub does not start workflow runs for pull requests opened by
-\`GITHUB_TOKEN\`, so the required checks stay pending forever and this PR sits blocked with
-nothing red to notice.
+To run the checks for this PR now, close and reopen this PR — works only if those workflows list
+\`reopened\` among their \`pull_request\` types — otherwise push any commit to \`$branch\`.
+No administrator merge is needed.
 
-To unblock it, make the checks fire under a user token:
-
-- close and reopen this PR — works only if those workflows list \`reopened\` among their
-  \`pull_request\` types
-- otherwise push any commit to \`$branch\`
-
-No admin bypass is needed either way."
+To fix this for future sync PRs, run \`install-kit.sh --pr\` from [mjs-project-template](https://github.com/jwilleke/mjs-project-template) with your own GitHub account.
+The installer adds the missing trigger to Markdown lint and keeps your customizations.
+The automatic sync cannot push changes to \`.github/workflows/\`."
 fi
 
 # P2 on creation: /pstatus places a PR by its own label first, and an unlabelled
 # one lands in Needs triage in every repo on every release.
 if gh pr create --base "$BASE" --head "$branch" \
      --label P2 --title "chore(kit): sync to $version" --body "$body" 2>kit-pr-error.txt; then
+  dispatch_checks
   exit 0
 fi
 
