@@ -120,6 +120,8 @@ See YAML frontmatter above for current project state.
 
 ## Key Decisions
 
+Standing decisions: [docs/standing-decisions.md](docs/standing-decisions.md). Product and deployment decisions, each with its date.
+
 - Embed node-oidc-provider rather than write a protocol implementation. It is MIT, OpenID Certified, and already supports device flow, UserInfo, refresh rotation, registration and client ID metadata documents.
 - The host owns sign-in. This package never stores passwords or factors; it receives the person, `amr` and `acr` from the host.
 - The hardening list from [activescott/auth#83](https://github.com/activescott/auth/issues/83) (an issue, not a PR) is this package's test checklist, proved end to end item by item in [src/hardening.test.ts](src/hardening.test.ts).
